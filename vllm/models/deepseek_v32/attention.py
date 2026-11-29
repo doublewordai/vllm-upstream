@@ -91,19 +91,29 @@ class DeepseekV32Indexer(nn.Module):
         self.quant_block_size = 128
         self.topk_indices_buffer = topk_indices_buffer
 
+        from vllm.v1.attention.backends.mla.indexer import (
+            dsa_indexer_uses_fp4,
+            get_max_prefill_buffer_size,
+        )
+
+        self.use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
+
         assert cache_config is not None, "DeepSeek V3.2 indexer requires cache_config"
+        if self.use_fp4_cache:
+            # MXFP4: 2 E2M1 nibbles/byte + 1 UE8M0 scale/32 elems (68 B/tok).
+            k_cache_head_dim = self.head_dim // 2 + self.head_dim // 32
+        else:
+            k_cache_head_dim = (
+                self.head_dim + self.head_dim // self.quant_block_size * 4
+            )
         self.k_cache = type(self).indexer_cache_cls(
-            head_dim=self.head_dim + self.head_dim // self.quant_block_size * 4,
+            head_dim=k_cache_head_dim,
             dtype=torch.uint8,
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
-
-        from vllm.v1.attention.backends.mla.indexer import (
-            get_max_prefill_buffer_size,
-        )
 
         self.max_total_seq_len = get_max_prefill_buffer_size(vllm_config)
         self.indexer_op = SparseAttnIndexer(
@@ -115,6 +125,7 @@ class DeepseekV32Indexer(nn.Module):
             self.max_model_len,
             self.max_total_seq_len,
             self.topk_indices_buffer,
+            use_fp4_cache=self.use_fp4_cache,
         )
 
     def process_weights_after_loading(self) -> None:
@@ -367,6 +378,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_norm_eps = self.indexer.k_norm.eps
             indexer_k_rope_cos_sin_cache = self.indexer_rope_emb.cos_sin_cache
             indexer_cache_shuffled = self.indexer.k_cache.uses_shuffled_layout
+            indexer_cache_fp4 = self.indexer.use_fp4_cache
             indexer_k_cache = None if self.use_pcp else self.indexer.k_cache.kv_cache
             index_k_out = torch.empty_like(index_k) if self.use_pcp else None
             indexer_softmax_scale = self.indexer.softmax_scale
@@ -379,6 +391,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_k_rope_cos_sin_cache = None
             indexer_k_cache = None
             indexer_cache_shuffled = False
+            indexer_cache_fp4 = False
             index_k_out = None
             indexer_softmax_scale = 0.0
             indexer_n_head_scale = 0.0
@@ -415,6 +428,7 @@ class DeepseekV32Attention(MLAAttention):
             indexer_slot_mapping=indexer_slot,
             indexer_k_cache=indexer_k_cache,
             indexer_cache_shuffled=indexer_cache_shuffled,
+            indexer_cache_fp4=indexer_cache_fp4,
             mla_kv_cache=mla_kv_cache,
             mla_kv_cache_dtype=self.kv_cache_dtype,
             mla_k_scale=mla_k_scale,
@@ -450,6 +464,15 @@ class DeepseekV32Attention(MLAAttention):
         else:
             index_q = None
 
+        if indexer_cache_fp4 and self.indexer is not None:
+            index_q_scale: torch.Tensor | None = torch.empty(
+                (num_tokens, self.indexer.n_head, self.indexer.head_dim // 32),
+                dtype=torch.uint8,
+                device=q_c.device,
+            )
+        else:
+            index_q_scale = None
+
         index_q_fp8, index_weights_out, mqa_q = fused_q(
             positions,
             q_pe,
@@ -464,7 +487,12 @@ class DeepseekV32Attention(MLAAttention):
             has_indexer=has_indexer,
             index_rope_interleave=self._index_rope_interleave,
             quantize_mqa=self._fp8_query and prepare_mqa_query,
+            index_q_scale_out=index_q_scale,
         )
+        # Pack 4 UE8M0 scale bytes per (token, head) into one int32 to match
+        # DeepGEMM's expected q_sf shape (T, H) int32 (matching DSv4 fused_indexer_q).
+        if index_q_scale is not None:
+            index_q_scale = index_q_scale.view(torch.int32).squeeze(-1)
 
         self._sparse_indexer_and_attn(
             positions,
@@ -472,6 +500,7 @@ class DeepseekV32Attention(MLAAttention):
             q_nope,
             q_pe,
             index_q_fp8,
+            index_q_scale,
             index_k_out,
             index_weights_out,
             kv_c_out,
@@ -490,6 +519,7 @@ class DeepseekV32Attention(MLAAttention):
         q_nope: torch.Tensor,
         q_pe: torch.Tensor,
         index_q_fp8: torch.Tensor | None,
+        index_q_scale: torch.Tensor | None,
         index_k: torch.Tensor | None,
         index_weights_out: torch.Tensor | None,
         kv_c: torch.Tensor | None,
@@ -508,7 +538,7 @@ class DeepseekV32Attention(MLAAttention):
                 self.indexer.k_cache.prefix,
                 self.indexer.k_cache.kv_cache,
                 index_q_fp8,
-                None,
+                index_q_scale,
                 index_k,
                 index_weights_out,
                 self.indexer.quant_block_size,
@@ -519,6 +549,7 @@ class DeepseekV32Attention(MLAAttention):
                 self.indexer.max_total_seq_len,
                 self.topk_indices_buffer,
                 skip_k_cache_insert=not self.use_pcp,
+                use_fp4_cache=self.indexer.use_fp4_cache,
                 use_pcp=self.use_pcp,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
                 dense_mha_metadata_layer_name=self._dense_mha_metadata_layer_name,

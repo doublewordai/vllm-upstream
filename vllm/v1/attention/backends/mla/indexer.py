@@ -1776,7 +1776,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     global_seq_lens=global_seq_lens_for_decode,
                     decode_lens=decode_lens,
                     decode_lens_cpu=decode_lens_cpu,
-                    query_start_loc=common_attn_metadata.query_start_loc[:num_decodes],
+                    query_start_loc=common_attn_metadata.query_start_loc[
+                        : num_decodes + 1
+                    ],
                     num_decode_tokens=num_decode_tokens,
                     use_native=use_native,
                     max_decode_len=max_decode_len,
@@ -1835,7 +1837,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         decode_lens=decode_lens,
                         decode_lens_cpu=decode_lens_cpu,
                         query_start_loc=common_attn_metadata.query_start_loc[
-                            :num_decodes
+                            : num_decodes + 1
                         ],
                         num_decodes=num_decodes,
                         num_decode_tokens=num_decode_tokens,

@@ -817,16 +817,26 @@ def sparse_attn_indexer(
             use_pcp,
             pcp_shard_decode_requests=pcp_shard_decode_requests,
         )
-        # scale_fmt can be None, but the function expects str
-        assert scale_fmt is not None
-        assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
-        ops.indexer_k_quant_and_cache(
-            k,
-            kv_cache,
-            slot_mapping_for_cache,
-            quant_block_size,
-            "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
-        )
+        if use_fp4_cache:
+            from vllm.models.deepseek_v32.common.kernels import (
+                indexer_k_mxfp4_quant_and_cache,
+            )
+
+            indexer_k_mxfp4_quant_and_cache(
+                k,
+                kv_cache,
+                slot_mapping_for_cache,
+            )
+        else:
+            # scale_fmt can be None, but the function expects str
+            assert scale_fmt is not None
+            ops.indexer_k_quant_and_cache(
+                k,
+                kv_cache,
+                slot_mapping_for_cache,
+                quant_block_size,
+                "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
+            )
     dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
     if dense_mha_layer and should_skip_indexer_scoring(
         attn_metadata.get(dense_mha_layer), forward_context.cudagraph_runtime_mode

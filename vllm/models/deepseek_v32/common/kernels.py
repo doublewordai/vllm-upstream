@@ -120,6 +120,137 @@ def _fp8_quant_and_cache_write(
 
 
 @triton.jit
+def _fp32x2_to_fp4x2(x_lo, x_hi):
+    # PTX cvt.rn.satfinite.e2m1x2.f32 packs $1 into high nibble, $2 into low nibble.
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .b8 tmp;
+            cvt.rn.satfinite.e2m1x2.f32 tmp, $1, $2;
+            cvt.u32.u8 $0, tmp;
+        }
+        """,
+        constraints="=r,f,f",
+        args=[x_hi, x_lo],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    ).to(tl.uint8)
+
+
+@triton.jit
+def _mxfp4_quantize_row(vals, HEAD_DIM: tl.constexpr):
+    """Quantize a 1-D vector of length HEAD_DIM (multiple of 32) to MXFP4.
+
+    Returns:
+        packed_flat: uint8[HEAD_DIM // 2], 2 E2M1 nibbles/byte (low=even, high=odd)
+        ue8m0:       uint8[HEAD_DIM // 32], per-32-element UE8M0 block scales
+
+    """
+    NUM_BLOCKS: tl.constexpr = HEAD_DIM // 32
+    HALF_BLOCK: tl.constexpr = 16
+    vals_bf16 = vals.to(tl.bfloat16).to(tl.float32)
+    pairs = tl.reshape(vals_bf16, (NUM_BLOCKS, HALF_BLOCK, 2))
+    even_2d, odd_2d = tl.split(pairs)
+    amax = tl.maximum(
+        tl.max(tl.abs(even_2d), axis=1),
+        tl.max(tl.abs(odd_2d), axis=1),
+    )
+    amax = tl.maximum(amax, 6.0 * (2**-126))
+    log2_ratio = tl.math.ceil(tl.math.log2(amax * (1.0 / 6.0)))
+    log2_ratio = tl.minimum(tl.maximum(log2_ratio, -127.0), 127.0)
+    inv_scale = tl.math.exp2(-log2_ratio)
+    ue8m0 = (log2_ratio + 127.0).to(tl.uint8)
+    packed = _fp32x2_to_fp4x2(
+        even_2d * inv_scale[:, None],
+        odd_2d * inv_scale[:, None],
+    )
+    return tl.reshape(packed, (HEAD_DIM // 2,)), ue8m0
+
+
+@triton.jit
+def _mxfp4_quant_and_cache_write(
+    vals,
+    slot_idx,
+    kv_cache_ptr,
+    cache_block_size,
+    cache_block_stride,
+    HEAD_DIM: tl.constexpr,
+):
+    """Quantize `vals` [HEAD_DIM] to MXFP4 and scatter into segregated block layout:
+      [0, bs * (HEAD_DIM // 2)):                packed E2M1 nibbles (64 B/tok)
+      [bs * (HEAD_DIM // 2), +bs * (HEAD_DIM // 32)): UE8M0 scale bytes (4 B/tok)
+    Matches DeepGEMM `fp8_fp4_paged_mqa_logits` and `cp_gather_indexer_k_quant_cache`.
+    """
+    if slot_idx < 0:
+        return
+    TOKEN_STRIDE: tl.constexpr = HEAD_DIM // 2
+    SCALE_DIM: tl.constexpr = HEAD_DIM // 32
+    packed_flat, ue8m0 = _mxfp4_quantize_row(vals, HEAD_DIM)
+    block_idx = slot_idx // cache_block_size
+    block_offset = slot_idx % cache_block_size
+    block_start = block_idx.to(tl.int64) * cache_block_stride
+    val_ptr = kv_cache_ptr + block_start + block_offset * TOKEN_STRIDE
+    scale_ptr = (
+        kv_cache_ptr
+        + block_start
+        + cache_block_size * TOKEN_STRIDE
+        + block_offset * SCALE_DIM
+    )
+    tl.store(val_ptr + tl.arange(0, TOKEN_STRIDE), packed_flat)
+    tl.store(scale_ptr + tl.arange(0, SCALE_DIM), ue8m0)
+
+
+@triton.jit
+def _indexer_k_mxfp4_quant_and_cache_kernel(
+    k_ptr,
+    k_stride,
+    kv_cache_ptr,
+    slot_mapping_ptr,
+    cache_block_size,
+    cache_block_stride,
+    HEAD_DIM: tl.constexpr,
+):
+    tok_idx = tl.program_id(0).to(tl.int64)
+    slot_idx = tl.load(slot_mapping_ptr + tok_idx)
+    if slot_idx < 0:
+        return
+    offs = tl.arange(0, HEAD_DIM)
+    vals = tl.load(k_ptr + tok_idx * k_stride + offs).to(tl.float32)
+    _mxfp4_quant_and_cache_write(
+        vals,
+        slot_idx,
+        kv_cache_ptr,
+        cache_block_size,
+        cache_block_stride,
+        HEAD_DIM,
+    )
+
+
+def indexer_k_mxfp4_quant_and_cache(
+    k: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+) -> None:
+    """Quantize indexer K `[T, HEAD_DIM]` to MXFP4 and scatter into uint8 cache."""
+    assert k.ndim == 2 and kv_cache.ndim == 3 and kv_cache.dtype == torch.uint8
+    num_tokens, head_dim = k.shape
+    if num_tokens == 0:
+        return
+    assert head_dim % 32 == 0 and head_dim == triton.next_power_of_2(head_dim)
+    _indexer_k_mxfp4_quant_and_cache_kernel[(num_tokens,)](
+        k,
+        k.stride(0),
+        kv_cache,
+        slot_mapping,
+        kv_cache.shape[1],
+        kv_cache.stride(0),
+        HEAD_DIM=head_dim,
+        num_warps=1,
+    )
+
+
+@triton.jit
 def _fused_norm_rope_kernel(
     pos_ptr,
     # Q RMS norm
@@ -173,6 +304,7 @@ def _fused_norm_rope_kernel(
     INDEXER_CACHE_BLOCK_TILE: tl.constexpr,
     INDEXER_CACHE_HEAD_TILE: tl.constexpr,
     INDEXER_CACHE_MX_SCALE: tl.constexpr,
+    INDEXER_CACHE_FP4: tl.constexpr,
     # MLA KV cache (concat kv_c_normed + k_pe_roped, uses slot_mapping_ptr)
     mla_cache_ptr,
     mla_cache_block_stride,
@@ -496,23 +628,33 @@ def _fused_norm_rope_kernel(
         # PCP inserts index K after gathering; other paths write it directly.
         if indexer_cache_ptr is not None and indexer_slot_mapping_ptr is not None:
             slot_idx = tl.load(indexer_slot_mapping_ptr + tok_idx)
-            _fp8_quant_and_cache_write(
-                result,
-                index_k_mask,
-                slot_idx,
-                indexer_cache_ptr,
-                indexer_cache_scale_ptr,
-                indexer_cache_block_size,
-                indexer_cache_stride,
-                index_k_block,
-                INDEX_K_DIM,
-                INDEXER_CACHE_SHUFFLE,
-                INDEXER_CACHE_BLOCK_TILE,
-                INDEXER_CACHE_HEAD_TILE,
-                INDEXER_CACHE_MX_SCALE,
-                FP8_MAX,
-                USE_FNUZ,
-            )
+            if INDEXER_CACHE_FP4:
+                _mxfp4_quant_and_cache_write(
+                    result,
+                    slot_idx,
+                    indexer_cache_ptr,
+                    indexer_cache_block_size,
+                    indexer_cache_stride,
+                    INDEX_K_DIM,
+                )
+            else:
+                _fp8_quant_and_cache_write(
+                    result,
+                    index_k_mask,
+                    slot_idx,
+                    indexer_cache_ptr,
+                    indexer_cache_scale_ptr,
+                    indexer_cache_block_size,
+                    indexer_cache_stride,
+                    index_k_block,
+                    INDEX_K_DIM,
+                    INDEXER_CACHE_SHUFFLE,
+                    INDEXER_CACHE_BLOCK_TILE,
+                    INDEXER_CACHE_HEAD_TILE,
+                    INDEXER_CACHE_MX_SCALE,
+                    FP8_MAX,
+                    USE_FNUZ,
+                )
 
 
 def fused_norm_rope(
@@ -536,6 +678,7 @@ def fused_norm_rope(
     indexer_slot_mapping: torch.Tensor | None = None,
     indexer_k_cache: torch.Tensor | None = None,
     indexer_cache_shuffled: bool = False,
+    indexer_cache_fp4: bool = False,
     mla_kv_cache: torch.Tensor | None = None,
     mla_kv_cache_dtype: str = "auto",
     mla_k_scale: torch.Tensor | None = None,
@@ -581,27 +724,39 @@ def fused_norm_rope(
         assert slot_mapping is not None
         if indexer_slot_mapping is None:
             indexer_slot_mapping = slot_mapping
-        idx_cache_mx_scale = mqa_logits_use_mx_scales()
-        idx_cache_scale_view = indexer_k_cache.view(torch.uint8).view(
-            torch.int32 if idx_cache_mx_scale else torch.float32
-        )
         idx_cache_block_size = indexer_k_cache.shape[1]
-        idx_cache_stride = indexer_k_cache.shape[2]
-        # The caller's cache reports whether its reader expects the shuffled
-        # layout; see DeepseekV32IndexerCache.uses_shuffled_layout.
-        idx_cache_shuffle = indexer_cache_shuffled
-        if idx_cache_shuffle:
-            assert idx_cache_block_size % _INDEXER_CACHE_BLOCK_TILE == 0, (
-                f"indexer K cache block size {idx_cache_block_size} must be a "
-                f"multiple of {_INDEXER_CACHE_BLOCK_TILE} for the shuffled layout"
-            )
         idx_cache_stride = indexer_k_cache.stride(0)
-        if indexer_k_cache.dtype == torch.uint8:
-            indexer_k_cache = indexer_k_cache.view(_FP8_DTYPE)
-        # The head tile is a byte count; the kernel indexes the cache in elements.
-        idx_cache_head_tile = (
-            _INDEXER_CACHE_HEAD_TILE_BYTES // indexer_k_cache.element_size()
-        )
+        if indexer_cache_fp4:
+            assert not indexer_cache_shuffled, (
+                "MXFP4 indexer cache uses segregated non-shuffled layout"
+            )
+            assert indexer_k_cache.dtype == torch.uint8
+            assert index_k_dim % 32 == 0 and index_k_dim == triton.next_power_of_2(
+                index_k_dim
+            )
+            idx_cache_mx_scale = False
+            idx_cache_scale_view = indexer_k_cache
+            idx_cache_shuffle = False
+            idx_cache_head_tile = _INDEXER_CACHE_HEAD_TILE_BYTES
+        else:
+            idx_cache_mx_scale = mqa_logits_use_mx_scales()
+            idx_cache_scale_view = indexer_k_cache.view(torch.uint8).view(
+                torch.int32 if idx_cache_mx_scale else torch.float32
+            )
+            # The caller's cache reports whether its reader expects the shuffled
+            # layout; see DeepseekV32IndexerCache.uses_shuffled_layout.
+            idx_cache_shuffle = indexer_cache_shuffled
+            if idx_cache_shuffle:
+                assert idx_cache_block_size % _INDEXER_CACHE_BLOCK_TILE == 0, (
+                    f"indexer K cache block size {idx_cache_block_size} must be a "
+                    f"multiple of {_INDEXER_CACHE_BLOCK_TILE} for the shuffled layout"
+                )
+            if indexer_k_cache.dtype == torch.uint8:
+                indexer_k_cache = indexer_k_cache.view(_FP8_DTYPE)
+            # The head tile is a byte count; the kernel indexes the cache in elements.
+            idx_cache_head_tile = (
+                _INDEXER_CACHE_HEAD_TILE_BYTES // indexer_k_cache.element_size()
+            )
     else:
         idx_cache_scale_view = None
         idx_cache_mx_scale = False
@@ -718,6 +873,7 @@ def fused_norm_rope(
         _INDEXER_CACHE_BLOCK_TILE,
         idx_cache_head_tile,
         idx_cache_mx_scale,
+        indexer_cache_fp4,
         # MLA KV cache (uses same slot_mapping)
         mla_kv_cache,
         mla_block_stride,
@@ -769,6 +925,9 @@ def _fused_q_kernel(
     index_q_fp8_ptr,
     index_q_fp8_stride0,
     index_q_fp8_stride1,
+    index_q_scale_ptr,
+    index_q_scale_stride0,
+    index_q_scale_stride1,
     INDEX_Q_HEAD_DIM: tl.constexpr,
     # MQA query pack: quantize ql_nope and RoPE+quantize q_pe into mqa_q_fp8
     ql_nope_ptr,
@@ -794,6 +953,7 @@ def _fused_q_kernel(
     index_weights_out_stride,
     HAS_INDEXER: tl.constexpr,
     INDEX_ROPE_INTERLEAVE: tl.constexpr,
+    INDEX_Q_FP4: tl.constexpr,
     QUANTIZE_MQA: tl.constexpr,
     USE_PDL: tl.constexpr,
     FP8_MAX: tl.constexpr,
@@ -944,22 +1104,39 @@ def _fused_q_kernel(
         roped = index_q * cos_full + sign * partner * sin_full
         index_q = tl.where(in_rope, roped, index_q)
 
-        # Index Q Quantize (from registers)
-        index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(index_q, FP8_MAX, USE_FNUZ)
-        tl.store(
-            index_q_fp8_ptr
-            + tok_idx * index_q_fp8_stride0
-            + head_idx * index_q_fp8_stride1
-            + index_q_block,
-            index_q_fp8,
-        )
-
-        # Index weights update
+        # Index Q Quantize (from registers) + index weights update
         index_weights = tl.load(
             index_weights_ptr + tok_idx * index_weights_stride + head_idx
-        )
-        index_weights = index_weights.to(tl.float32)
-        index_weights *= index_q_scale
+        ).to(tl.float32)
+        if INDEX_Q_FP4:
+            packed_q, q_ue8m0 = _mxfp4_quantize_row(index_q, INDEX_Q_HEAD_DIM)
+            tl.store(
+                index_q_fp8_ptr
+                + tok_idx * index_q_fp8_stride0
+                + head_idx * index_q_fp8_stride1
+                + tl.arange(0, INDEX_Q_HEAD_DIM // 2),
+                packed_q,
+            )
+            tl.store(
+                index_q_scale_ptr
+                + tok_idx * index_q_scale_stride0
+                + head_idx * index_q_scale_stride1
+                + tl.arange(0, INDEX_Q_HEAD_DIM // 32),
+                q_ue8m0,
+            )
+            # MXFP4 keeps per-32-element UE8M0 scales in index_q_scale_ptr;
+            # do not fold a per-head scale into index_weights.
+        else:
+            index_q_fp8, index_q_scale = _fp8_ue8m0_quantize(index_q, FP8_MAX, USE_FNUZ)
+            tl.store(
+                index_q_fp8_ptr
+                + tok_idx * index_q_fp8_stride0
+                + head_idx * index_q_fp8_stride1
+                + index_q_block,
+                index_q_fp8,
+            )
+            index_weights *= index_q_scale
+
         index_weights *= index_weights_softmax_scale
         index_weights *= index_weights_head_scale
         tl.store(
@@ -983,6 +1160,7 @@ def fused_q(
     has_indexer: bool = True,
     index_rope_interleave: bool = False,
     quantize_mqa: bool = True,
+    index_q_scale_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse the MQA-query and indexer-query RoPE/quantization.
 
@@ -1015,10 +1193,11 @@ def fused_q(
     assert index_weights is not None
     num_index_q_heads = index_q.shape[1]
     index_q_head_dim = index_q.shape[2]
+    index_q_fp4 = has_indexer and index_q_scale_out is not None
     # fused_q is shared with the ROCm path, and the CuTeDSL module imports
     # cutlass at module scope, so only reach for it on CUDA.
     cutedsl_kernel: Callable[..., None] | None = None
-    if current_platform.is_cuda():
+    if current_platform.is_cuda() and not index_q_fp4:
         from vllm.models.deepseek_v32.nvidia.ops.fused_q_cutedsl import (
             fused_q_cutedsl,
             is_fused_q_cutedsl_supported,
@@ -1051,7 +1230,24 @@ def fused_q(
         mqa_q_fp8 = q_pe_out  # unused placeholder for the fp8 pack pointer
         mqa_q = q_pe_out
 
-    index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
+    if index_q_fp4:
+        assert index_q_scale_out is not None
+        assert index_q_head_dim % 32 == 0
+        assert index_q_scale_out.shape == (
+            num_tokens,
+            num_index_q_heads,
+            index_q_head_dim // 32,
+        )
+        assert index_q_scale_out.dtype == torch.uint8
+        index_q_fp8 = torch.empty(
+            (num_tokens, num_index_q_heads, index_q_head_dim // 2),
+            dtype=torch.uint8,
+            device=index_q.device,
+        )
+        index_q_scale_arg = index_q_scale_out
+    else:
+        index_q_fp8 = torch.empty_like(index_q, dtype=_FP8_DTYPE)
+        index_q_scale_arg = _dummy((1, 1, 1), torch.uint8, q_pe.device)
     index_weights_out = torch.empty_like(index_weights, dtype=torch.float32)
     if cutedsl_kernel is not None:
         cutedsl_kernel(
@@ -1097,6 +1293,9 @@ def fused_q(
         index_q_fp8,
         index_q_fp8.stride(0),
         index_q_fp8.stride(1),
+        index_q_scale_arg,
+        index_q_scale_arg.stride(0),
+        index_q_scale_arg.stride(1),
         index_q_head_dim,
         ql_nope,
         ql_nope.stride(0),
@@ -1118,6 +1317,7 @@ def fused_q(
         index_weights_out.stride(0),
         HAS_INDEXER=has_indexer,
         INDEX_ROPE_INTERLEAVE=index_rope_interleave,
+        INDEX_Q_FP4=index_q_fp4,
         QUANTIZE_MQA=quantize_mqa,
         FP8_MAX=_FP8_MAX,
         USE_FNUZ=_USE_FNUZ,
