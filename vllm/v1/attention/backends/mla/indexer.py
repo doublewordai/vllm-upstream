@@ -109,6 +109,78 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     return use_fp4
 
 
+@triton.jit
+def _prepare_varlen_decode_kernel(
+    seq_lens_ptr,
+    query_start_loc_ptr,
+    decode_seq_lens_ptr,
+    block_table_ptr,
+    block_table_stride,
+    expanded_block_table_ptr,
+    expanded_bt_stride,
+    decode_lens_ptr_out,
+    num_decodes,
+    num_decode_tokens,
+    BLOCK_BT: tl.constexpr,
+):
+    """GPU-driven 1-kernel Triton replacement for variable/padded decode expansion.
+
+    Reads per-request lengths from `query_start_loc[r + 1] - query_start_loc[r]`
+    (zero aliasing with `decode_lens_ptr_out`), clamps `seq_len == 0` padding
+    rows to 0, and zeroes tail tokens past `query_start_loc[num_decodes]`.
+    """
+    req_id = tl.program_id(0)
+    if req_id < num_decodes:
+        q_start = tl.load(query_start_loc_ptr + req_id)
+        q_end = tl.load(query_start_loc_ptr + req_id + 1)
+        d_len = q_end - q_start
+        seq_len = tl.load(seq_lens_ptr + req_id)
+        ctx_start = seq_len - d_len
+        src = block_table_ptr + req_id * block_table_stride
+        for j in range(0, d_len):
+            tok = q_start + j
+            per_tok_seq_len = tl.where(seq_len > 0, tl.maximum(ctx_start + j + 1, 0), 0)
+            tl.store(decode_seq_lens_ptr + tok, per_tok_seq_len)
+            tl.store(decode_lens_ptr_out + tok, 1)
+            dst = expanded_block_table_ptr + tok * expanded_bt_stride
+            for i in range(0, expanded_bt_stride, BLOCK_BT):
+                off = i + tl.arange(0, BLOCK_BT)
+                m = off < expanded_bt_stride
+                val = tl.load(src + off, mask=m, other=0)
+                tl.store(dst + off, val, mask=m)
+    elif req_id == num_decodes:
+        actual_expanded = tl.load(query_start_loc_ptr + num_decodes)
+        for tok in range(actual_expanded, num_decode_tokens):
+            tl.store(decode_seq_lens_ptr + tok, 0)
+            tl.store(decode_lens_ptr_out + tok, 1)
+            tl.store(expanded_block_table_ptr + tok * expanded_bt_stride, 0)
+
+
+@triton.jit
+def _prepare_global_decode_seq_lens_kernel(
+    global_seq_lens_ptr,
+    query_start_loc_ptr,
+    out_ptr,
+    num_decodes,
+    num_decode_tokens,
+):
+    """GPU-driven 1-kernel Triton replacement for `_prepare_global_decode_seq_lens`."""
+    req_id = tl.program_id(0)
+    if req_id < num_decodes:
+        q_start = tl.load(query_start_loc_ptr + req_id)
+        q_end = tl.load(query_start_loc_ptr + req_id + 1)
+        d_len = q_end - q_start
+        g_seq = tl.load(global_seq_lens_ptr + req_id)
+        ctx_start = g_seq - d_len
+        for j in range(0, d_len):
+            per_tok_seq_len = tl.where(g_seq > 0, tl.maximum(ctx_start + j + 1, 0), 0)
+            tl.store(out_ptr + q_start + j, per_tok_seq_len)
+    elif req_id == num_decodes:
+        actual_expanded = tl.load(query_start_loc_ptr + num_decodes)
+        for tok in range(actual_expanded, num_decode_tokens):
+            tl.store(out_ptr + tok, 0)
+
+
 class PrepareUniformDecodeKernel(
     VllmTritonJitKernel["PrepareUniformDecodeKernel.CompileKey"]
 ):
@@ -1285,24 +1357,45 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode_lens = self.decode_lens_buffer[:num_decode_tokens]
                 return seq_lens, block_table, decode_lens, num_decode_tokens, False
             else:
-                # Variable decode lengths.
-                # Assume 4 requests with seq_lens [10, 7, 12, 0] (the final req is
-                # padding) and decode_lens [3, 1, 4, 0] in the below example comments.
-                # The context lengths are therefore
-                # [10-3, 7-1, 12-4, 0-0] = [7, 6, 8, 0].
+                # Variable or padded decode lengths.
+                if (
+                    seq_lens.is_cuda
+                    and num_decodes > 0
+                    and block_table.is_contiguous()
+                    and self.expanded_block_table_buffer.is_contiguous()
+                ):
+                    _prepare_varlen_decode_kernel[(num_decodes + 1,)](
+                        seq_lens,
+                        query_start_loc,
+                        self.decode_seq_lens_buffer,
+                        block_table,
+                        block_table.stride(0),
+                        self.expanded_block_table_buffer,
+                        self.expanded_block_table_buffer.stride(0),
+                        self.decode_lens_buffer,
+                        num_decodes,
+                        num_decode_tokens,
+                        BLOCK_BT=1024,
+                        num_warps=4,
+                    )
+                    self.decode_seq_lens_buffer[num_decode_tokens:] = 0
+                    return (
+                        self.decode_seq_lens_buffer[:num_decode_tokens],
+                        self.expanded_block_table_buffer[:num_decode_tokens],
+                        self.decode_lens_buffer[:num_decode_tokens],
+                        num_decode_tokens,
+                        False,
+                    )
 
-                # 3 + 1 + 4 + 0 = 8
+                # CPU / non-contiguous fallback.
                 actual_expanded = int(decode_lens_cpu.sum().item())
 
                 # Fuse expanded_base and expanded_starts into a single
                 # repeat_interleave:
                 # seq_len_i = (context_start[b] - query_start_loc[b]) + arange[i] + 1
                 # where context_start[b] = seq_lens[b] - decode_lens[b].
-                # Example: offsets = [7-0, 6-3, 8-4, 0-8] = [7, 3, 4, -8]
-                # expanded_offsets  = [7, 7, 7, 3, 4, 4, 4, 4]
-                # result            = [8, 9, 10, 7, 9, 10, 11, 12]
                 expanded_offsets = torch.repeat_interleave(
-                    seq_lens - decode_lens - query_start_loc,
+                    seq_lens - decode_lens - query_start_loc[:num_decodes],
                     decode_lens,
                     output_size=actual_expanded,
                 )
@@ -1374,10 +1467,22 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         if use_native or max_decode_len <= 1:
             return global_seq_lens
 
+        num_decodes = global_seq_lens.shape[0]
+        if global_seq_lens.is_cuda and num_decodes > 0:
+            _prepare_global_decode_seq_lens_kernel[(num_decodes + 1,)](
+                global_seq_lens,
+                query_start_loc,
+                self.global_decode_seq_lens_buffer,
+                num_decodes,
+                num_decode_tokens,
+                num_warps=1,
+            )
+            return self.global_decode_seq_lens_buffer[:num_decode_tokens]
+
         actual_expanded = int(decode_lens_cpu.sum().item())
         if actual_expanded > 0:
             expanded_offsets = torch.repeat_interleave(
-                global_seq_lens - decode_lens - query_start_loc,
+                global_seq_lens - decode_lens - query_start_loc[:num_decodes],
                 decode_lens,
                 output_size=actual_expanded,
             )
@@ -1776,7 +1881,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     global_seq_lens=global_seq_lens_for_decode,
                     decode_lens=decode_lens,
                     decode_lens_cpu=decode_lens_cpu,
-                    query_start_loc=common_attn_metadata.query_start_loc[:num_decodes],
+                    query_start_loc=common_attn_metadata.query_start_loc[
+                        : num_decodes + 1
+                    ],
                     num_decode_tokens=num_decode_tokens,
                     use_native=use_native,
                     max_decode_len=max_decode_len,
@@ -1835,7 +1942,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                         decode_lens=decode_lens,
                         decode_lens_cpu=decode_lens_cpu,
                         query_start_loc=common_attn_metadata.query_start_loc[
-                            :num_decodes
+                            : num_decodes + 1
                         ],
                         num_decodes=num_decodes,
                         num_decode_tokens=num_decode_tokens,
